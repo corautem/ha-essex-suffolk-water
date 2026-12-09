@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,6 +11,7 @@ import pytest
 from custom_components.essex_suffolk_water.const import (
     BACKFILL_MAX_DAYS,
     DOMAIN,
+    MAX_CONCURRENT_REQUESTS,
     TIMEZONE,
 )
 from custom_components.essex_suffolk_water.coordinator import EswDataUpdateCoordinator
@@ -63,6 +65,73 @@ async def test_update_populates_sensors_without_stats(
     assert md.last_reading is not None
     # History not backfilled yet -> no statistics written.
     mock_stats["add_stats"].assert_not_called()
+
+
+async def test_recent_days_requested_concurrently_up_to_limit(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    mock_stats: dict[str, MagicMock],
+) -> None:
+    """Recent days are fetched concurrently, never more than the limit at once."""
+    in_flight = 0
+    peak = 0
+    fetched: list[datetime] = []
+
+    async def get_usage(_account_id, _serial, start_date, _granularity):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)
+        in_flight -= 1
+        fetched.append(start_date)
+        return make_day_readings(start_date)
+
+    mock_client.get_usage = AsyncMock(side_effect=get_usage)
+    coordinator = _build_coordinator(hass, mock_config_entry, mock_client)
+
+    data = await asyncio.wait_for(coordinator._async_update_data(), timeout=5)
+
+    assert peak == MAX_CONCURRENT_REQUESTS
+    assert sorted(fetched) == [datetime(2026, 7, d) for d in range(12, 16)]
+    assert data[SERIAL].daily_consumption == 300.0
+
+
+async def test_failed_day_stops_other_requests_before_failing(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    mock_stats: dict[str, MagicMock],
+) -> None:
+    """When one day fails, no other request is left running once the refresh fails."""
+    other_started = asyncio.Event()
+    never_set = asyncio.Event()
+    in_flight: set[datetime] = set()
+    cancelled: list[datetime] = []
+
+    async def get_usage(_account_id, _serial, start_date, _granularity):
+        if start_date == datetime(2026, 7, 12):
+            await other_started.wait()
+            msg = "Unexpected status 429."
+            raise ApiError(msg)
+        in_flight.add(start_date)
+        other_started.set()
+        try:
+            await never_set.wait()
+        except asyncio.CancelledError:
+            cancelled.append(start_date)
+            raise
+        finally:
+            in_flight.discard(start_date)
+
+    mock_client.get_usage = AsyncMock(side_effect=get_usage)
+    coordinator = _build_coordinator(hass, mock_config_entry, mock_client)
+
+    with pytest.raises(UpdateFailed):
+        await asyncio.wait_for(coordinator._async_update_data(), timeout=5)
+
+    assert cancelled
+    assert not in_flight
 
 
 async def test_backfill_inserts_statistics(

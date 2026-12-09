@@ -19,6 +19,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from eswater import (
@@ -54,6 +55,7 @@ from .const import (
     CONF_EMAIL,
     CONF_PASSWORD,
     DOMAIN,
+    MAX_CONCURRENT_REQUESTS,
     RECENT_DAYS,
     SCAN_INTERVAL,
     TIMEZONE,
@@ -109,6 +111,8 @@ class EswDataUpdateCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         # Serialises statistics writes so cumulative sums stay consistent
         # between the background backfill and regular incremental appends.
         self._stats_lock = asyncio.Lock()
+        # Shared by the poll and the background backfill.
+        self._request_slots = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         self._backfill_scheduled = False
         # Regular polls only append statistics once the one-time deep backfill
         # has finished, so the oldest-to-newest sum ordering is preserved.
@@ -136,9 +140,14 @@ class EswDataUpdateCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
             end_day = self._today() - timedelta(days=1)
             recent_start = end_day - timedelta(days=RECENT_DAYS)
 
+            days = [recent_start + timedelta(days=n) for n in range(RECENT_DAYS + 1)]
+
             data: dict[str, MeterData] = {}
             for meter in meters:
-                readings = await self._fetch_hourly(meter, recent_start, end_day)
+                # The few recent days are requested concurrently, a few at a time,
+                # instead of RECENT_DAYS + 1 sequential portal round trips.
+                per_day = await self._fetch_days(meter, days)
+                readings = sorted(chain.from_iterable(per_day), key=lambda r: r.timestamp)
                 data[meter.serial] = self._summarise(meter, readings)
                 if self._history_ready:
                     async with self._stats_lock:
@@ -333,6 +342,27 @@ class EswDataUpdateCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         readings: list[UsageReading] = []
         day = start_day
         while day <= end_day:
+            readings.extend(await self._fetch_day(meter, day))
+            await asyncio.sleep(BACKFILL_THROTTLE)
+            day += timedelta(days=1)
+        readings.sort(key=lambda r: r.timestamp)
+        return readings
+
+    async def _fetch_days(self, meter: Meter, days: list[date]) -> list[list[UsageReading]]:
+        """Fetch several days concurrently; if one fails, stop the rest first."""
+        tasks = [asyncio.create_task(self._fetch_day(meter, day)) for day in days]
+        try:
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            # gather() leaves the other requests running when one raises.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    async def _fetch_day(self, meter: Meter, day: date) -> list[UsageReading]:
+        """Fetch one UK-local calendar day of hourly readings."""
+        async with self._request_slots:
             rows = await self.client.get_usage(
                 meter.account_id,
                 meter.serial,
@@ -340,14 +370,9 @@ class EswDataUpdateCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
                 datetime(day.year, day.month, day.day),  # noqa: DTZ001
                 Granularity.HOURLY,
             )
-            if rows:
-                readings.extend(rows)
-            else:
-                _LOGGER.debug("No hourly data for %s on %s", _meter_ref(meter), day)
-            await asyncio.sleep(BACKFILL_THROTTLE)
-            day += timedelta(days=1)
-        readings.sort(key=lambda r: r.timestamp)
-        return readings
+        if not rows:
+            _LOGGER.debug("No hourly data for %s on %s", _meter_ref(meter), day)
+        return rows
 
     def _today(self) -> date:
         """Current date in the supplier's (UK) time zone."""
